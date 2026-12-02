@@ -36,8 +36,8 @@ flowchart TD
     
     subgraph ProviderPool["Resilient Provider Pool"]
         P1["Tier 1: Groq Cloud (gpt-oss-120b)"]
-        P2["Tier 2: OpenRouter Gateway (gemma-4-31b-it)"]
-        P3["Tier 3: Google Gemini (gemini-3.5-flash)"]
+        P2["Tier 2: Google Gemini (gemini-3.6-flash / 3.8-flash)"]
+        P3["Tier 3: OpenRouter Gateway (openrouter/free)"]
         
         P1 -.->|429 Rate Limit| P2
         P2 -.->|Network Failover| P3
@@ -66,8 +66,8 @@ flowchart TD
 ### 3. Multi-Provider LLM Resilience Pool
 Production inference is configured with automated failover:
 - **Tier 1 (Primary):** Groq Cloud (`openai/gpt-oss-120b`) for low-latency token generation.
-- **Tier 2 (Secondary):** OpenRouter Free Tier (`google/gemma-4-31b-it`) automatically triggered on rate limits (HTTP 429) or upstream connectivity failures.
-- **Tier 3 (Tertiary):** Google Gemini 3.5 Flash for mission-critical baseline redundancy.
+- **Tier 2 (Secondary):** Google Gemini (`gemini-3.6-flash` with `gemini-3.8-flash` fallback) automatically triggered on rate limits (HTTP 429) or upstream connectivity failures.
+- **Tier 3 (Tertiary):** OpenRouter Free Tier (`openrouter/free` auto-router) for mission-critical baseline redundancy.
 
 ### 4. Safety and Citation Agent
 - Extracts and deduplicates document metadata (`source`, `page`) from retrieved chunks.

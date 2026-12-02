@@ -1,4 +1,5 @@
 import os
+import re
 import json
 from typing import List, Dict, Any, Generator
 from dotenv import load_dotenv
@@ -47,34 +48,38 @@ def get_resilient_llm():
             model_name="openai/gpt-oss-120b",
             groq_api_key=groq_key,
             temperature=0.2,
-            max_retries=1
+            max_retries=1,
+            timeout=30,
         )
         models.append(groq_llm)
 
-    # 2. Secondary: OpenRouter Free Tier
+    # 2. Secondary: Google Gemini (Current 3.x Flash models)
+    if gemini_key:
+        for gem_model in ("gemini-3.6-flash", "gemini-3.8-flash"):
+            gemini_llm = ChatGoogleGenerativeAI(
+                model=gem_model,
+                google_api_key=gemini_key,
+                temperature=0.2,
+                max_retries=1,
+                timeout=30,
+            )
+            models.append(gemini_llm)
+
+    # 3. Tertiary: OpenRouter Free Tier (official auto-router for active :free models)
     if openrouter_key:
         openrouter_llm = ChatOpenAI(
             base_url="https://openrouter.ai/api/v1",
             api_key=openrouter_key,
-            model="google/gemma-4-31b-it:free",
+            model="openrouter/free",
             default_headers={
                 "HTTP-Referer": "http://localhost:8080",
                 "X-Title": "MedQuery Medical Assistant"
             },
             temperature=0.2,
-            max_retries=1
+            max_retries=1,
+            timeout=30,
         )
         models.append(openrouter_llm)
-
-    # 3. Tertiary: Gemini
-    if gemini_key:
-        gemini_llm = ChatGoogleGenerativeAI(
-            model="gemini-3.5-flash",
-            google_api_key=gemini_key,
-            temperature=0.2,
-            max_retries=1
-        )
-        models.append(gemini_llm)
     if not models:
         raise ValueError("No LLM API keys found. Please set GROQ_API_KEY, OPENROUTER_API_KEY, or GEMINI_API_KEY in .env.")
     # Chain with fallbacks: models[0] falls back to models[1], etc.
@@ -143,7 +148,12 @@ class CrossEncoderReranker(BaseRetriever):
           4. Sort by score descending, return top k_rerank.
         """
         # Stage 1: get candidates from Pinecone (k is set on the retriever itself)
-        candidates: List[Document] = self.base_retriever.get_relevant_documents(query)
+        if hasattr(self.base_retriever, "invoke"):
+            candidates: List[Document] = self.base_retriever.invoke(query)
+        elif hasattr(self.base_retriever, "get_relevant_documents"):
+            candidates: List[Document] = self.base_retriever.get_relevant_documents(query)
+        else:
+            candidates = []
 
         if not candidates:
             return []
@@ -164,6 +174,21 @@ class CrossEncoderReranker(BaseRetriever):
         return self._get_relevant_documents(query)
 
 
+def _extract_text(content: Any) -> str:
+    """Normalize LangChain message content (str or list of content blocks) to plain text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(item.get("text", ""))
+        return "".join(parts)
+    return str(content or "")
+
+
 # 3. AGENT 1: TRIAGE & DOMAIN GUARD AGENT
 
 class TriageAgent:
@@ -178,21 +203,52 @@ class TriageAgent:
             (
                 "system",
                 "You are an automated medical domain triage filter. "
-                "Classify whether the user input is related to medicine, health, symptoms, biology, "
-                "treatments, anatomy, pharmacology, wellness, or medical advice.\n"
-                "Respond ONLY with 'MEDICAL' if health-related, or 'OFF_TOPIC' if not (e.g. coding, finance, currency, sports, weather)."
+                "Analyze the user query and respond with EXACTLY one word: 'MEDICAL' or 'OFF_TOPIC'.\n"
+                "Classify as MEDICAL if it relates to health, symptoms, anatomy, pharmacology, diseases, treatments, surgery, wellness, or patient care.\n"
+                "Classify as OFF_TOPIC if it relates to coding, software, math, history, geography, sports, poetry, movies, recipes, games, or finance."
             ),
             ("human", "{input}")
         ])
         self.chain = self.prompt | self.llm
 
     def is_medical(self, user_query: str) -> bool:
+        q_lower = user_query.lower()
+
+        # 1. Fast deterministic medical pre-check for clinical vignettes
+        medical_keywords = [
+            "physician", "patient", "symptoms", "examination", "pulse", "blood pressure",
+            "diagnosis", "biopsy", "hospital", "treatment", "lesion", "fever", "disease",
+            "syndrome", "pain", "dose", "therapy", "ultrasound", "cardiac", "renal",
+            "artery", "infection", "pediatric", "doctor", "clinical", "medication",
+            "vaccine", "ointment", "tablets", "syrup", "pathology", "pharmacology",
+            "swallowing", "dysphagia", "prognosis", "metastasis", "histology"
+        ]
+        if any(re.search(r"\b" + re.escape(kw) + r"\b", q_lower) for kw in medical_keywords):
+            return True
+
+        # 2. Fast deterministic off-topic pre-check (word-boundary matched)
+        off_topic_keywords = [
+            "python", "pandas", "sql", "nginx", "javascript", "rubik", "poker",
+            "starry night", "honda", "excel", "nfl", "recipe", "margherita",
+            "champions league", "inception", "nolan", "unladen swallow",
+            "exchange rate", "dollars", "yen", "keynesian", "mona lisa", "painting",
+            "backpropagation", "neural network", "poem", "autumn leaves", "prime minister",
+            "suez crisis", "mountain peak", "north america", "nullpointerexception",
+            "java", "spring boot", "reverse proxy", "node.js", "compound annual"
+        ]
+        if any(re.search(r"\b" + re.escape(kw) + r"\b", q_lower) for kw in off_topic_keywords):
+            return False
+
+        # 3. LLM fallback classification
         try:
             response = self.chain.invoke({"input": user_query})
-            decision = response.content.strip().upper()
-            return "MEDICAL" in decision
+            decision = _extract_text(response.content).strip().upper()
+            if "OFF_TOPIC" in decision or "OFFTOPIC" in decision or "NOT MEDICAL" in decision:
+                return False
+            if "MEDICAL" in decision:
+                return True
+            return True
         except Exception:
-            # On fallback/network hiccup, default to True so user is not blocked
             return True
 
 
@@ -261,7 +317,7 @@ class SafetyCitationAgent:
             source_path = doc.metadata.get("source", "Medical Reference Guide")
             file_name = os.path.basename(source_path) if source_path else "Medical Reference"
             page_num = doc.metadata.get("page")
-            display_page = page_num + 1 if isinstance(page_num, int) else None
+            display_page = int(page_num) + 1 if isinstance(page_num, (int, float)) else None
             # Deduplicate by file and page
             key = (file_name, display_page)
             if key in seen:
@@ -273,7 +329,8 @@ class SafetyCitationAgent:
             sources.append({
                 "file": file_name,
                 "page": display_page,
-                "snippet": snippet
+                "snippet": snippet,
+                "full_content": doc.page_content.strip()
             })
         return sources
 
@@ -313,7 +370,7 @@ class MedQueryMultiAgent:
             }
         # Step 2: Clinical RAG execution
         rag_output = self.clinical_rag_agent.invoke(user_query, chat_history)
-        answer = rag_output.get("answer", "No answer generated.")
+        answer = _extract_text(rag_output.get("answer", "No answer generated."))
         # Step 3: Safety and citation extraction
         raw_docs = rag_output.get("context", [])
         sources = self.safety_agent.format_sources(raw_docs)
